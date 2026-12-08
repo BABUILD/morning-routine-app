@@ -81,15 +81,32 @@ function createMonthlyInvoice() {
     });
   }
 
-  // ① 同じ案件＋配布日について、後から来たメールが「修正メール」（要確認）の場合だけ
-  //    最新メール由来の行に置き換える。修正でない別メール（追加地区など）は両方残す
+  // ① 同じ案件＋配布日が複数のメールにある場合：
+  //    ・最新メールが修正メール（要確認）なら、最新メールの分だけを請求する
+  //    ・そうでなければ両方とも請求する（手入力の行や追加地区を勝手に落とさないため）
+  //      → 二重請求の可能性があるので「確認メモ」に書き出す
   var latestByProject = {};
+  var mailsByProject = {};
   candidates.forEach(function(c) {
     var key = invoiceProjectKey(c.projectName) + '|' + c.deliveryDate;
     var cur = latestByProject[key];
     if (!cur || c.receivedAt > cur.receivedAt) {
       latestByProject[key] = { receivedAt: c.receivedAt, isCorrection: c.isCorrection };
     }
+    if (!mailsByProject[key]) mailsByProject[key] = {};
+    mailsByProject[key][c.receivedAt] = true;
+  });
+
+  // 請求書には載せず、別シート「確認メモ」に書き出す社内向けの確認事項
+  var memos = [];
+  Object.keys(mailsByProject).forEach(function(key) {
+    var n = Object.keys(mailsByProject[key]).length;
+    if (n < 2) return;
+    var parts = key.split('|');
+    var latest = latestByProject[key];
+    memos.push(['複数メール', parts[0] + '（' + parts[1] + '）', latest.isCorrection
+      ? n + '通のメールあり → 修正メール（' + formatJst(latest.receivedAt) + ' 受信）の分だけを請求。旧メール分は除外'
+      : n + '通のメールあり → すべて請求に含めています。同じ内容の再送なら台帳で古い方を「除外」にしてください（二重請求の恐れ）']);
   });
 
   // ② 同一メールの二重処理による完全重複行を除外（二重請求の防止）
@@ -104,11 +121,15 @@ function createMonthlyInvoice() {
     if (seenRows[rowKey]) return;
     seenRows[rowKey] = true;
 
-    // 請求書の備考列に出す内容：※注記と⚠️警告のみ（修正メール理由などは省く）
-    var invoiceNote = extractInvoiceNote(c.note);
+    var label = c.name + (c.area ? '（' + c.area + '）' : '') + ' ' + c.deliveryDate + ' ' + c.method;
+    // 台帳の⚠️警告（部数不一致・単価要確認・未抽出）は確認メモへ
+    String(c.note || '').split(/\s*\/\s*/).forEach(function(p) {
+      if (/^⚠️(部数不一致|単価要確認|未抽出)/.test(p)) memos.push(['抽出警告', label, p]);
+    });
     if (isNaN(parseFloat(c.qty)) || isNaN(parseFloat(c.price))) {
-      invoiceNote = (invoiceNote ? invoiceNote + ' ' : '') + '⚠️数量/単価未確定';
+      memos.push(['数量/単価未確定', label, '数量または単価が数値ではありません（' + c.qty + ' / ' + c.price + '）。請求書の該当行を手で修正してください']);
     }
+
     rows.push({
       name: c.name,
       area: c.area,
@@ -116,7 +137,7 @@ function createMonthlyInvoice() {
       method: c.method,
       qty: c.qty,
       price: c.price,
-      note: invoiceNote,
+      note: extractInvoiceNote(c.note),   // 請求書の備考は ※重量特別単価 のみ
       sortKey: invoiceStartTime(c.deliveryDate, c.receivedAt)
     });
   });
@@ -138,6 +159,7 @@ function createMonthlyInvoice() {
   sheet.setName('請求書');
 
   buildInvoiceSheet(sheet, rows, year, mon);
+  writeMemoSheet(ss, memos);
 
   var folder = DriveApp.getFolderById(INVOICE_CONFIG.OUTPUT_FOLDER_ID);
   var file = DriveApp.getFileById(ss.getId());
@@ -156,6 +178,28 @@ function createMonthlyInvoice() {
 
   Logger.log('請求書を作成しました：' + ss.getUrl());
   if (pdfUrl) Logger.log('PDF：' + pdfUrl);
+  if (memos.length > 0) {
+    Logger.log('⚠️ 確認事項が ' + memos.length + ' 件あります（スプレッドシートの「確認メモ」シート）');
+    memos.forEach(function(m) { Logger.log('・[' + m[0] + '] ' + m[1] + '：' + m[2]); });
+  }
+}
+
+// 社内向けの確認事項を別シートに書く（PDFは請求書シートだけを書き出すので先方には出ない）
+function writeMemoSheet(ss, memos) {
+  var memo = ss.insertSheet('確認メモ');
+  if (memos.length === 0) {
+    memo.getRange(1, 1).setValue('確認事項はありません');
+    return;
+  }
+  memo.getRange(1, 1, 1, 3).setValues([['種類', '対象', '内容']]).setFontWeight('bold');
+  memo.getRange(2, 1, memos.length, 3).setValues(memos);
+  memo.setColumnWidth(1, 110);
+  memo.setColumnWidth(2, 360);
+  memo.setColumnWidth(3, 520);
+}
+
+function formatJst(time) {
+  return Utilities.formatDate(new Date(time), 'Asia/Tokyo', 'M/d HH:mm');
 }
 
 // 指定シートをPDFとして書き出す（グリッド線なし・A4縦・幅に合わせる）
@@ -287,8 +331,9 @@ function buildInvoiceSheet(sheet, rows, year, mon) {
   var amtCol = L(col.amount);
   sheet.getRange(8, col.price).setValue('小計').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
   sheet.getRange(8, col.amount).setFormula('=SUM(' + amtCol + firstDataRow + ':' + amtCol + '1012)');
-  sheet.getRange(9, col.price).setValue('消費税（10%）').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
-  sheet.getRange(9, col.amount).setFormula('=' + amtCol + '8/10');
+  sheet.getRange(9, col.price).setValue('消費税（' + Math.round(C.TAX_RATE * 100) + '%）').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
+  // 1円未満は切り捨て
+  sheet.getRange(9, col.amount).setFormula('=ROUNDDOWN(' + amtCol + '8*' + C.TAX_RATE + ',0)');
   sheet.getRange(10, col.price).setValue('合計').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
   sheet.getRange(10, col.amount).setFormula('=SUM(' + amtCol + '8:' + amtCol + '9)').setFontWeight('bold');
   sheet.getRange(8, col.price, 3, 2).setBorder(true, true, true, true, true, true);
@@ -367,24 +412,15 @@ function invoiceProjectKey(name) {
     .replace(/[\s　]+/g, '');
 }
 
-// 台帳の備考から請求書に載せる部分だけを作る
-//   ・「特別単価」「重量」に触れた※注記 → 固定文言 SPECIAL_PRICE_LABEL に置き換え
-//   ・⚠️ 警告（部数不一致・単価要確認・未抽出）→ そのまま（人の確認を促す）
-//   ・それ以外の※注記（配布指示・先方の内輪コメント等）→ 請求書には載せない
+// 台帳の備考から請求書の備考欄に載せる文言を作る
+//   ・「特別単価」「重量」に触れた※注記があれば固定文言 SPECIAL_PRICE_LABEL だけを載せる
+//   ・それ以外（配布指示・先方の内輪コメント・⚠️警告）は請求書に載せない（警告は確認メモへ）
 function extractInvoiceNote(note) {
   if (!note) return '';
-  var parts = String(note).split(/\s*\/\s*/);
-  var out = [];
-  var special = false;
-  parts.forEach(function(p) {
-    if (/^[※＊]/.test(p)) {
-      if (/特別単価|重量/.test(p)) special = true;
-      return;
-    }
-    if (/^⚠️(部数不一致|単価要確認|未抽出)/.test(p)) out.push(p);
+  var special = String(note).split(/\s*\/\s*/).some(function(p) {
+    return /^[※＊]/.test(p) && /特別単価|重量/.test(p);
   });
-  if (special) out.unshift(INVOICE_CONFIG.SPECIAL_PRICE_LABEL);
-  return out.join(' ');
+  return special ? INVOICE_CONFIG.SPECIAL_PRICE_LABEL : '';
 }
 
 // 配布日文字列（例「7/30～8/2」「8/1～8/2」）から請求月判定用のDateを返す

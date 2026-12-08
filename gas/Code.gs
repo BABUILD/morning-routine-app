@@ -20,7 +20,7 @@ var CONFIG = {
   MAX_EMAILS_PER_RUN: 8,
   LOOKBACK_DAYS: 3,
   // 処理ログに記録するコード版。古いプロジェクトが並行稼働していないかの判別に使う
-  CODE_VERSION: '2026.12.08',
+  CODE_VERSION: '2026.12.08-2',
   LINE_CHANNEL_TOKEN: 'IJmmPEPsYCBjzsZvrfRZJTrZlCPIqA83QL/5mBNsOzFePxCPO63i1RDjC1nLXvLrpKg1Fm+XlmXr8ckBMlHBkkpBO+kdajBkjVFSMKhSdZewiv/dFFMpDs67AJVjKQqrijHUGvGV9OcuG+5GbVwwSQdB04t89/1O/w1cDnyilFU=',
   LINE_USER_ID: 'U56e0ed67aaa35a7aaf28af831431b025'
 };
@@ -30,13 +30,14 @@ var CONFIG = {
 // タイマートリガーにはこの関数を設定する
 // ============================================================
 function processEmails() {
-  runProcess('newer_than:' + CONFIG.LOOKBACK_DAYS + 'd');
+  var cutoff = new Date(Date.now() - CONFIG.LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+  runProcess('newer_than:' + CONFIG.LOOKBACK_DAYS + 'd', cutoff);
 }
 
 // ============================================================
 // 共通処理ループ
 // ============================================================
-function runProcess(dateFilter) {
+function runProcess(dateFilter, cutoff) {
   // 同時実行を防ぐ（トリガーの重複起動・手動実行の重なりによる二重処理対策）
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) {
@@ -45,13 +46,13 @@ function runProcess(dateFilter) {
   }
 
   try {
-    runProcessInner(dateFilter);
+    runProcessInner(dateFilter, cutoff);
   } finally {
     lock.releaseLock();
   }
 }
 
-function runProcessInner(dateFilter) {
+function runProcessInner(dateFilter, cutoff) {
   var savedLabel = getOrCreateLabel(CONFIG.SAVED_LABEL_NAME);
   var processedCount = 0;
   // 処理ログに成功記録があるメールIDは再処理しない（台帳への重複追記を防止）
@@ -74,6 +75,9 @@ function runProcessInner(dateFilter) {
       for (var m = 0; m < messages.length; m++) {
         if (processedCount >= CONFIG.MAX_EMAILS_PER_RUN) break;
         var message = messages[m];
+        // 検索はスレッド単位なので、新着の返信が来ると古い元メールも一緒に返ってくる。
+        // 対象期間より前のメールはここで除外する（古いメールの再処理＝台帳の二重登録を防ぐ）
+        if (cutoff && message.getDate() < cutoff) continue;
         if (message.getFrom().indexOf(senderInfo.email) === -1) continue;
         if (senderInfo.subject && message.getSubject().indexOf(senderInfo.subject) === -1) continue;
         if (processedIds[message.getId()]) {
@@ -89,7 +93,9 @@ function runProcessInner(dateFilter) {
   }
 }
 
-// 処理ログから「成功」済みのメールIDを集める
+// 処理ログから処理済みのメールIDを集める
+// 「成功」に加え、ステータス空欄の行（ステータスを書き込む前の古い版で処理された分）も処理済みとみなす。
+// 「失敗」だけの行は再処理の対象にする。
 function getProcessedMessageIds() {
   var ids = {};
   try {
@@ -104,7 +110,7 @@ function getProcessedMessageIds() {
     values.forEach(function(r) {
       var messageId = r[0];        // E列
       var status = r[8];           // M列
-      if (messageId && status === '成功') ids[messageId] = true;
+      if (messageId && status !== '失敗') ids[messageId] = true;
     });
   } catch (e) {
     Logger.log('処理済みIDの取得に失敗: ' + e.message);
@@ -342,16 +348,22 @@ function saveMetadata(folder, message, saveResult, extracted, correctionInfo) {
 function extractEmailData(message) {
   var full = message.getPlainBody() || stripHtmlTags(message.getBody());
 
-  // 引用部分（From: 以下）を切り分ける
-  var quoteCutIdx = full.search(/\nFrom:\s/);
+  // 引用部分を切り分ける（Outlookの「From:」、「-----Original Message-----」、
+  // Gmail等の「〇〇 <xx@xx> wrote: / のメッセージ:」のどれでも区切る）
+  var quoteStartRe = /\n(?:From:\s|-{2,}\s*Original Message\s*-{2,}|[^\n]*<[^>\n]+@[^>\n]+>[^\n]*[:：][ \t]*\r?\n)/i;
+  var quoteCutIdx = full.search(quoteStartRe);
   var top = quoteCutIdx > 0 ? full.substring(0, quoteCutIdx) : full;
   var quoted = '';
   if (quoteCutIdx > 0) {
     quoted = full.substring(quoteCutIdx);
     // 多段引用の場合は直近1通分だけを対象にする
-    var next = quoted.substring(1).search(/\nFrom:\s/);
+    var next = quoted.substring(1).search(quoteStartRe);
     if (next > 0) quoted = quoted.substring(0, next + 1);
+    // 「> 」で始まる引用行は記号を外して読む
+    quoted = quoted.replace(/^[ \t]*>+[ \t]?/gm, '');
   }
+  // 本文側に混ざった「> 」引用行は解析対象から外す
+  top = top.replace(/^[ \t]*>.*$/gm, '');
 
   var result = parseBodyText(top);
 
@@ -823,7 +835,7 @@ function sendCompletionEmail(message, saveResult, extracted, correctionInfo, log
       '',
       '【処理情報】',
       '・処理日時：' + logData.processedAt,
-      '・Gmail処理：保存済みラベル付与済み / アーカイブ済み / 自動削除なし',
+      '・Gmail処理：この通知のあと保存済みラベル付与・アーカイブ（自動削除なし）',
       '',
       '保存内容を確認し、問題なければ元Gmail側の該当メールを手動で削除してください。'
     ]);
@@ -904,18 +916,27 @@ function sendLineNotification(message, extracted, correctionInfo, saveResult) {
       lines.push('⚠️ ' + correctionInfo.reason);
     }
 
-    UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
+    // LINEの1メッセージは5,000文字まで。超える場合は切り詰める
+    var text = lines.join('\n');
+    if (text.length > 4900) text = text.substring(0, 4900) + '\n…（長いため省略。完了メールを確認してください）';
+
+    var token = PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_TOKEN') || CONFIG.LINE_CHANNEL_TOKEN;
+    var resp = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
       method: 'post',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + CONFIG.LINE_CHANNEL_TOKEN
+        'Authorization': 'Bearer ' + token
       },
       payload: JSON.stringify({
         to: CONFIG.LINE_USER_ID,
-        messages: [{ type: 'text', text: lines.join('\n') }]
+        messages: [{ type: 'text', text: text }]
       }),
       muteHttpExceptions: true
     });
+    // 送信失敗（トークン切れ・上限超過など）はログに残す
+    if (resp.getResponseCode() !== 200) {
+      Logger.log('LINE送信失敗: HTTP ' + resp.getResponseCode() + ' ' + resp.getContentText());
+    }
   } catch (e) {
     Logger.log('LINE送信エラー: ' + e.message);
   }
