@@ -48,6 +48,8 @@ function createCompletionReportDraft() {
     if (reported) continue;
     // 修正メールで差し替えられた旧行・別請求の取引先は報告対象外
     if (billStatus.indexOf('除外') === 0) continue;
+    // キャンセル連絡が来た案件は完了報告に載せない
+    if (confirmStatus.indexOf('キャンセル') !== -1) continue;
 
     var endDate = parseDeliveryEndDate(deliveryDate, receivedAt);
     if (!endDate) continue;

@@ -143,6 +143,20 @@ function processSingleEmail(message, thread, savedLabel, senderInfo) {
     var extracted = extractEmailData(message);
     var correctionInfo = detectCorrection(message);
 
+    // キャンセル連絡：旧案件の台帳行に印を付ける（引用部分から明細を拾い直さない）
+    var cancelInfo = detectCancellation(message);
+    if (cancelInfo.isCancel) {
+      if (extracted.fromQuote) extracted.rows = [];
+      var flagged = flagCancelledLedgerRows(message, cancelInfo);
+      extracted.warnings.push(flagged.length > 0
+        ? '⚠️キャンセル連絡：' + flagged.join('、') + ' の台帳行に「⚠️キャンセル連絡あり」を付けました（請求・報告から外すか確認してください）'
+        : '⚠️キャンセル連絡らしきメールですが、該当する案件を台帳から特定できませんでした（手動で確認してください）');
+    }
+
+    // 本文の部数と添付Excelの部数を照合
+    try { checkExcelAttachments(message, extracted); }
+    catch (eX) { extracted.warnings.push('添付Excelの部数照合でエラー：' + eX.message); }
+
     var saveResult = saveEmailToDrive(message, extracted, correctionInfo);
     logData.folderUrl = saveResult.folderUrl;
     logData.htmlFileUrl = saveResult.htmlFileUrl;
@@ -1015,6 +1029,232 @@ function writeLedger(message, saveResult, extracted, correctionInfo, senderInfo)
       na.area      // P列：配布エリア
     ]);
   });
+}
+
+// ============================================================
+// 添付Excelとの部数照合
+//   ① メール本文の総部数 ＝ 本文の集合＋戸建の合計（parseBodyText で照合済み）
+//   ② 本文の集合・戸建の合計 ＝ 添付Excelの合計行（集合+戸建）
+//   ③ Excel内の各地区の部数の合計 ＝ Excelの合計行
+//   食い違いは「⚠️部数不一致（Excel…）」として警告・台帳備考に残す（請求書作成時は確認メモに出る）
+// ============================================================
+function checkExcelAttachments(message, extracted) {
+  if (!extracted.rows || extracted.rows.length === 0) return;
+
+  var excels = [];
+  message.getAttachments().forEach(function(att) {
+    var fileName = att.getName();
+    if (/\.xls$/i.test(fileName)) {
+      extracted.warnings.push('添付「' + fileName + '」は古いExcel形式（.xls）のため部数照合できません');
+      return;
+    }
+    if (!/\.xlsx$/i.test(fileName)) return;
+    try {
+      var info = readPostingExcel(att.copyBlob());
+      if (!info) return;
+      info.fileName = fileName;
+      info.project = (fileName.match(/【([^】]+)】/) || [])[1] || info.project || '';
+      excels.push(info);
+    } catch (e) {
+      extracted.warnings.push('添付「' + fileName + '」を読み取れず部数照合できませんでした（' + e.message + '）');
+    }
+  });
+  if (excels.length === 0) return;
+
+  // ③ Excel内の整合性
+  excels.forEach(function(x) {
+    if (x.internalMismatch) {
+      var w = '⚠️部数不一致（Excel内）：「' + x.fileName + '」の地区別合計 集合' + x.partsShu + '＋戸建' + x.partsKo +
+              ' ≠ 合計行 ' + x.shu + '+' + x.ko;
+      extracted.warnings.push(w);
+      markRows(extracted.rows, x.project, w);
+    }
+  });
+
+  // ② 案件ごとに本文とExcelを照合（同じ案件のExcelが地区別に複数あれば合算）
+  var byProject = {};
+  excels.forEach(function(x) {
+    var key = excelMatchKey(x.project);
+    if (!key) return;
+    if (!byProject[key]) byProject[key] = { name: x.project, shu: 0, ko: 0 };
+    byProject[key].shu += x.shu;
+    byProject[key].ko += x.ko;
+  });
+
+  Object.keys(byProject).forEach(function(key) {
+    var ex = byProject[key];
+    var mailShu = 0, mailKo = 0, found = false;
+    extracted.rows.forEach(function(r) {
+      if (!projectMatches(r.name || r.projectName, key)) return;
+      found = true;
+      var q = parseInt(r.quantity, 10);
+      if (isNaN(q)) return;
+      if (r.method === '集合') mailShu += q;
+      if (r.method === '戸建') mailKo += q;
+    });
+    if (!found) {
+      extracted.warnings.push('添付Excel「' + ex.name + '」に対応する案件が本文に見つかりません（案件名の表記違い・本文の書き漏れの可能性）');
+      return;
+    }
+    if (mailShu !== ex.shu || mailKo !== ex.ko) {
+      var w = '⚠️部数不一致（Excel）：' + ex.name + ' 本文 集合' + mailShu + '・戸建' + mailKo +
+              ' ／ Excel 集合' + ex.shu + '・戸建' + ex.ko;
+      extracted.warnings.push(w);
+      markRows(extracted.rows, key, w);
+    }
+  });
+}
+
+// 添付xlsx（Blob）から部数を読む
+function readPostingExcel(blob) {
+  blob.setContentType('application/zip');
+  var parts = Utilities.unzip(blob);
+  var shared = '', sheet = '';
+  parts.forEach(function(p) {
+    var n = p.getName();
+    if (n === 'xl/sharedStrings.xml') shared = p.getDataAsString('UTF-8');
+    if (n === 'xl/worksheets/sheet1.xml') sheet = p.getDataAsString('UTF-8');
+  });
+  if (!sheet) return null;
+  return parsePostingSheetXml(shared, sheet);
+}
+
+// シートXMLを読み、セルを上から順に並べて「集合+戸建」形式の部数を拾う
+//   最後の「a+b」を合計行、それより上を地区別の部数とみなす
+function parsePostingSheetXml(sharedXml, sheetXml) {
+  var strings = [];
+  var siRe = /<si>([\s\S]*?)<\/si>/g, m;
+  while ((m = siRe.exec(sharedXml || '')) !== null) {
+    // <rPh>（ふりがな）は本文ではないので除く
+    var inner = m[1].replace(/<rPh\b[\s\S]*?<\/rPh>/g, '');
+    var text = '';
+    var tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g, t;
+    while ((t = tRe.exec(inner)) !== null) text += t[1];
+    strings.push(decodeXml(text));
+  }
+
+  var cells = [];
+  var cRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
+  while ((m = cRe.exec(sheetXml)) !== null) {
+    var attrs = m[1] || '', body = m[2] || '';
+    var type = (attrs.match(/\bt="([^"]+)"/) || [])[1];
+    var v = (body.match(/<v>([\s\S]*?)<\/v>/) || [])[1];
+    var val = '';
+    if (type === 's' && v !== undefined) val = strings[parseInt(v, 10)] || '';
+    else if (type === 'inlineStr') val = decodeXml(((body.match(/<t\b[^>]*>([\s\S]*?)<\/t>/) || [])[1]) || '');
+    else if (v !== undefined) val = decodeXml(v);
+    if (val !== '') cells.push(String(val).trim());
+  }
+
+  var area = '';
+  var project = '';
+  var pairs = [];
+  cells.forEach(function(c, i) {
+    var a = c.match(/「([^」]+)」/);
+    if (!area && a) area = a[1];
+    if (!project && c === '物件名') {
+      for (var j = i + 1; j < cells.length && j < i + 8; j++) {
+        if (cells[j] && cells[j] !== '配布期間') { /* 見出しの直後ではなく値の行 */ }
+      }
+    }
+    var p = normalizeNumbers(c).match(/^([\d,]+)\s*[+＋]\s*([\d,]+)$/);
+    if (p) pairs.push([parseInt(p[1].replace(/,/g, ''), 10), parseInt(p[2].replace(/,/g, ''), 10)]);
+  });
+  if (pairs.length === 0) return null;
+
+  var last = pairs[pairs.length - 1];
+  var body2 = pairs.slice(0, -1);
+  var partsShu = body2.reduce(function(s, x) { return s + x[0]; }, 0);
+  var partsKo = body2.reduce(function(s, x) { return s + x[1]; }, 0);
+
+  var result = { area: area, project: project, shu: last[0], ko: last[1],
+                 partsShu: partsShu, partsKo: partsKo, internalMismatch: false };
+  if (pairs.length === 2 && (partsShu !== last[0] || partsKo !== last[1])) {
+    // 2つだけで一致しない＝合計行がなく地区が2つ、とみなして全体を合計する
+    result.shu = partsShu + last[0];
+    result.ko = partsKo + last[1];
+  } else if (pairs.length >= 3 && (partsShu !== last[0] || partsKo !== last[1])) {
+    result.internalMismatch = true;
+  }
+  return result;
+}
+
+function decodeXml(s) {
+  return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+                  .replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
+// Excelファイル名の案件名と本文の案件名を突き合わせるキー（空白・括弧の中身を除く）
+function excelMatchKey(name) {
+  return String(name || '').replace(/[（(][^）)]*[）)]/g, '').replace(/[\s　]+/g, '');
+}
+
+function projectMatches(rowName, key) {
+  var k = excelMatchKey(rowName);
+  if (!k || !key) return false;
+  return k === key || k.indexOf(key) !== -1 || key.indexOf(k) !== -1;
+}
+
+function markRows(rows, projectOrKey, warning) {
+  var key = excelMatchKey(projectOrKey);
+  rows.forEach(function(r) {
+    if (projectMatches(r.name || r.projectName, key)) {
+      r.note = r.note ? r.note + ' / ' + warning : warning;
+    }
+  });
+}
+
+// ============================================================
+// キャンセル連絡の処理
+//   キャンセル・中止の連絡を検知したら、本文に名前が出てくる案件の台帳行に
+//   「⚠️キャンセル連絡あり」を付ける（自動で請求から外すことはしない）
+//   → 完了報告からは外れ、請求書作成時は「確認メモ」に出る
+// ============================================================
+function detectCancellation(message) {
+  var top = mailTopText(message);
+  var subject = message.getSubject();
+  var re = /キャンセル|中止|取りやめ|取り止め|取止め|見送り|配布(なし|無し|しない)|なくなりました|無くなりました/;
+  if (re.test(subject) || re.test(top)) return { isCancel: true, top: top };
+  return { isCancel: false, top: top };
+}
+
+// 本文のうち引用より上の部分（キャンセルの判定・案件名の照合に使う）
+function mailTopText(message) {
+  var full = message.getPlainBody() || stripHtmlTags(message.getBody());
+  var idx = full.search(/\n(?:From:\s|-{2,}\s*Original Message\s*-{2,}|[^\n]*<[^>\n]+@[^>\n]+>[^\n]*[:：][ \t]*\r?\n)/i);
+  var top = idx > 0 ? full.substring(0, idx) : full;
+  return normalizeNumbers(top.replace(/^[ \t]*>.*$/gm, ''));
+}
+
+// 台帳の既存行のうち、キャンセル連絡の本文に案件名が出てくるものに印を付ける。印を付けた案件名を返す
+function flagCancelledLedgerRows(message, cancelInfo) {
+  var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+  var sheet = ss.getSheetByName(CONFIG.LEDGER_SHEET_NAME);
+  if (!sheet) return [];
+  var last = sheet.getLastRow();
+  if (last < 2) return [];
+
+  var compactTop = cancelInfo.top.replace(/[\s　]+/g, '');
+  var data = sheet.getRange(2, 1, last - 1, 14).getValues();
+  var since = new Date(message.getDate().getTime() - 60 * 24 * 60 * 60 * 1000);
+  var stamp = 'キャンセル連絡（' + formatDateJST(message.getDate()) + ' 受信）';
+  var matched = {};
+
+  for (var i = 0; i < data.length; i++) {
+    var name = String(data[i][3] || '');
+    var key = excelMatchKey(name);
+    if (key.length < 4 || compactTop.indexOf(key) === -1) continue;   // 短すぎる名前は誤判定防止で対象外
+    if (String(data[i][12] || '').indexOf('除外') === 0) continue;
+    var t = (data[i][0] instanceof Date) ? data[i][0] : new Date(data[i][0]);
+    if (isNaN(t.getTime()) || t < since || t >= message.getDate()) continue;
+    if (String(data[i][11] || '').indexOf('キャンセル') !== -1) { matched[key] = name; continue; }
+
+    sheet.getRange(i + 2, 12).setValue('⚠️キャンセル連絡あり');
+    var oldNote = String(data[i][13] || '');
+    sheet.getRange(i + 2, 14).setValue(oldNote ? oldNote + ' / ' + stamp : stamp);
+    matched[key] = name;
+  }
+  return Object.keys(matched).map(function(k) { return matched[k]; });
 }
 
 // ============================================================

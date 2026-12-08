@@ -77,6 +77,7 @@ function createMonthlyInvoice() {
       price: price,
       note: note,
       isCorrection: confirmStatus.indexOf('要確認') !== -1,
+      cancelFlag: confirmStatus.indexOf('キャンセル') !== -1,
       receivedAt: (receivedAt instanceof Date) ? receivedAt.getTime() : new Date(receivedAt).getTime()
     });
   }
@@ -122,10 +123,13 @@ function createMonthlyInvoice() {
     seenRows[rowKey] = true;
 
     var label = c.name + (c.area ? '（' + c.area + '）' : '') + ' ' + c.deliveryDate + ' ' + c.method;
-    // 台帳の⚠️警告（部数不一致・単価要確認・未抽出）は確認メモへ
+    // 台帳の⚠️警告（部数不一致（本文・Excel）・単価要確認・未抽出）は確認メモへ
     String(c.note || '').split(/\s*\/\s*/).forEach(function(p) {
       if (/^⚠️(部数不一致|単価要確認|未抽出)/.test(p)) memos.push(['抽出警告', label, p]);
     });
+    if (c.cancelFlag) {
+      memos.push(['キャンセル連絡', label, 'この案件にキャンセル連絡が来ています。請求書に含めています。配布していなければ請求書の行を削除し、台帳M列を「除外」にしてください']);
+    }
     if (isNaN(parseFloat(c.qty)) || isNaN(parseFloat(c.price))) {
       memos.push(['数量/単価未確定', label, '数量または単価が数値ではありません（' + c.qty + ' / ' + c.price + '）。請求書の該当行を手で修正してください']);
     }
@@ -250,6 +254,8 @@ function buildInvoiceSheet(sheet, rows, year, mon) {
   // ---- 上部（左：タイトル・宛名・請求金額・振込先／右：請求日・番号・自社情報）----
   sheet.getRange(1, col.name).setValue(mon + '月　請　求　書').setFontSize(20).setFontWeight('bold');
   sheet.getRange(3, col.name).setValue(C.BILL_TO).setFontSize(14).setFontWeight('bold');
+  // 宛名の下線（案件名列の下罫線）
+  sheet.getRange(3, col.name).setBorder(null, null, true, null, null, null, '#000000', SpreadsheetApp.BorderStyle.SOLID);
   sheet.getRange(5, col.name).setValue('下記の通りご請求申し上げます。');
 
   sheet.getRange(2, col.price).setValue('請求日：' + year + '/' + mon + '/' + lastDay);
@@ -291,6 +297,8 @@ function buildInvoiceSheet(sheet, rows, year, mon) {
   sheet.getRange(headerRow, col.no, 1, lastCol - col.no + 1)
        .setValues([headers.slice(col.no, lastCol + 1)])
        .setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
+  // 備考の見出しだけ水色（11月手修正版に合わせる）
+  sheet.getRange(headerRow, col.note).setBackground('#cfe2f3');
 
   // No.〜単価（値）
   var values = rows.map(function(r, i) {
@@ -342,29 +350,35 @@ function buildInvoiceSheet(sheet, rows, year, mon) {
   // ---- 画像：ロゴは右上、印鑑は小計ブロックの左 ----
   try {
     var logoBlob = findImageInFolder(C.IMAGE_FOLDER_ID, C.LOGO_NAME_KEYWORD);
-    if (logoBlob) sheet.insertImage(logoBlob, col.cumul, 1).setWidth(60).setHeight(60);
+    // 請求書番号の右（累計列・2〜4行目あたり）
+    if (logoBlob) sheet.insertImage(logoBlob, col.cumul, 2, 0, 0).setWidth(70).setHeight(70);
   } catch (e) {
     Logger.log('ロゴ画像の挿入に失敗: ' + e.message);
   }
   try {
     var stampBlob = findImageInFolder(C.IMAGE_FOLDER_ID, C.STAMP_NAME_KEYWORD);
-    if (stampBlob) sheet.insertImage(stampBlob, col.price - 1, 8).setWidth(70).setHeight(70);
+    // ロゴの下・小計ブロックの右上（累計列・6〜8行目あたり）
+    if (stampBlob) sheet.insertImage(stampBlob, col.cumul, 6, 30, 5).setWidth(60).setHeight(60);
   } catch (e) {
     Logger.log('印鑑画像の挿入に失敗: ' + e.message);
   }
 
-  // ---- 列幅 ----
-  sheet.setColumnWidth(1, 20);            // A：余白
-  sheet.setColumnWidth(col.no, 40);
-  sheet.setColumnWidth(col.name, split ? 220 : 300);
+  // ---- 列幅・行高（11月手修正版の見た目に合わせる）----
+  sheet.setColumnWidth(1, 18);            // A：余白
+  sheet.setColumnWidth(col.no, 42);
+  sheet.setColumnWidth(col.name, split ? 220 : 320);
   if (split) sheet.setColumnWidth(col.area, 150);
   sheet.setColumnWidth(col.date, 95);
   sheet.setColumnWidth(col.method, 65);
   sheet.setColumnWidth(col.qty, 80);
-  sheet.setColumnWidth(col.price, 75);
+  sheet.setColumnWidth(col.price, 92);    // 「消費税（10%）」が収まる幅
   sheet.setColumnWidth(col.amount, 95);
   sheet.setColumnWidth(col.cumul, 95);
-  sheet.setColumnWidth(col.note, 110);
+  sheet.setColumnWidth(col.note, 100);
+  sheet.setRowHeight(1, 40);              // タイトル
+  sheet.setRowHeight(6, 27);              // ご請求金額
+  sheet.setRowHeight(7, 32);
+  sheet.getRange(1, 1, firstDataRow + n, lastCol).setVerticalAlignment('middle');
 }
 
 // 列番号（1始まり）→ 列記号（A, B, …）
