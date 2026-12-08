@@ -20,7 +20,7 @@ var CONFIG = {
   MAX_EMAILS_PER_RUN: 8,
   LOOKBACK_DAYS: 3,
   // 処理ログに記録するコード版。古いプロジェクトが並行稼働していないかの判別に使う
-  CODE_VERSION: '2026.10.10',
+  CODE_VERSION: '2026.12.08',
   LINE_CHANNEL_TOKEN: 'IJmmPEPsYCBjzsZvrfRZJTrZlCPIqA83QL/5mBNsOzFePxCPO63i1RDjC1nLXvLrpKg1Fm+XlmXr8ckBMlHBkkpBO+kdajBkjVFSMKhSdZewiv/dFFMpDs67AJVjKQqrijHUGvGV9OcuG+5GbVwwSQdB04t89/1O/w1cDnyilFU=',
   LINE_USER_ID: 'U56e0ed67aaa35a7aaf28af831431b025'
 };
