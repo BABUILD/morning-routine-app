@@ -35,6 +35,7 @@ function createCompletionReportDraft() {
   for (var i = 1; i < data.length; i++) {
     var receivedAt = data[i][0];   // A: 受信日時
     var projectName = data[i][3];  // D: 案件名
+    var nameArea = reportNameArea(data[i][3], data[i][15]);  // 案件名・配布エリア（P列があれば優先）
     var deliveryDate = String(data[i][4] || '');  // E: 配布日
     var method = data[i][5];       // F: 配布方式
     var qty = data[i][6];          // G: 部数
@@ -56,6 +57,8 @@ function createCompletionReportDraft() {
     targets.push({
       rowIdx: i + 1,
       projectName: projectName,
+      name: nameArea.name,
+      area: nameArea.area,
       deliveryDate: deliveryDate,
       method: method,
       qty: qty,
@@ -102,8 +105,7 @@ function createCompletionReportDraft() {
     var key = projectKey(t.projectName) + '|' + t.deliveryDate;
     if (t.receivedAt !== latestByProject[key]) return;
 
-    var rowKey = [String(t.projectName).replace(/[\s　]+/g, ''), t.deliveryDate,
-                  t.method, t.qty, t.price].join('|');
+    var rowKey = [t.name, t.area, t.deliveryDate, t.method, t.qty, t.price].join('|');
     if (seenRows[rowKey]) return;
     seenRows[rowKey] = true;
     countTargets.push(t);
@@ -119,8 +121,8 @@ function createCompletionReportDraft() {
       dateOrder.push(dateKey);
     }
     var g = byDate[dateKey];
-    // 案件名の（市区名）を外し、余分な空白を正規化してまとめる
-    var name = String(t.projectName).replace(/（[^）]+）$/, '').replace(/[\s　]+/g, ' ').trim();
+    // 案件名（エリア抜き）でまとめる。同じ案件の複数エリア分は部数を合算
+    var name = t.name;
     if (!g.projects[name]) {
       g.projects[name] = 0;
       g.order.push(name);
@@ -279,7 +281,7 @@ function debugReportRows() {
         (data[i][0] instanceof Date) ? data[i][0] : new Date(data[i][0]),
         'Asia/Tokyo', 'MM/dd HH:mm'),
       subject: data[i][2],
-      projectName: projectName,
+      projectName: reportDisplayName(data[i][3], data[i][15]),
       deliveryDate: deliveryDate,
       method: data[i][5],
       qty: data[i][6],
@@ -318,6 +320,25 @@ function debugReportRows() {
   Object.keys(groupTotal).forEach(function(k) {
     Logger.log(k + ' → ' + formatNumber(groupTotal[k]) + '部');
   });
+}
+
+// 台帳のD列（案件名）とP列（配布エリア）から {name, area} を作る
+// P列が空の旧行は、D列末尾の「（市区町村…）」をエリアとして分解する
+function reportNameArea(nameCell, areaCell) {
+  var area = String(areaCell || '').trim();
+  var name = String(nameCell || '').trim();
+  if (area) return { name: name, area: area };
+  var m = name.match(/^(.*?)[\s　]*[（(]([^（）()]*)[）)]$/);
+  if (m && /[都道府県市区町村郡]$/.test(m[2].trim())) {
+    return { name: m[1].trim(), area: m[2].trim() };
+  }
+  return { name: name, area: '' };
+}
+
+// 表示用「案件名（エリア）」
+function reportDisplayName(nameCell, areaCell) {
+  var na = reportNameArea(nameCell, areaCell);
+  return na.area ? na.name + '（' + na.area + '）' : na.name;
 }
 
 // 案件名から市区名（…）・予備日表記・空白を除いた比較用キー

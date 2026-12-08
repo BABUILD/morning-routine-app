@@ -28,7 +28,11 @@ var INVOICE_CONFIG = {
   COLOR_CUMULATIVE: '#1155cc',
   // 先方から「請求書に特別単価と記入」等の指示があった行に付ける固定文言
   // （メールの※本文はそのまま載せず、必ずこの文言に置き換える）
-  SPECIAL_PRICE_LABEL: '※重量特別単価'
+  SPECIAL_PRICE_LABEL: '※重量特別単価',
+  // 案件名と配布エリアを別の列に分ける（false にすると「案件名（エリア）」の1列表示）
+  SPLIT_AREA_COLUMN: true,
+  // 明細を配布開始日順に並べる（false なら台帳の並び順のまま）
+  SORT_BY_DATE: true
 };
 
 function createMonthlyInvoice() {
@@ -62,8 +66,11 @@ function createMonthlyInvoice() {
     if (!d) continue;
     if (d.getFullYear() !== year || d.getMonth() + 1 !== mon) continue;
 
+    var na = invoiceNameArea(projectName, data[i][15]);   // D列＋P列（配布エリア）
     candidates.push({
       projectName: projectName,
+      name: na.name,
+      area: na.area,
       deliveryDate: deliveryDate,
       method: method,
       qty: qty,
@@ -93,8 +100,7 @@ function createMonthlyInvoice() {
     var latest = latestByProject[key];
     if (latest.isCorrection && c.receivedAt !== latest.receivedAt) return;
 
-    var rowKey = [String(c.projectName).replace(/[\s　]+/g, ''), c.deliveryDate,
-                  c.method, c.qty, c.price].join('|');
+    var rowKey = [c.name, c.area, c.deliveryDate, c.method, c.qty, c.price].join('|');
     if (seenRows[rowKey]) return;
     seenRows[rowKey] = true;
 
@@ -103,8 +109,23 @@ function createMonthlyInvoice() {
     if (isNaN(parseFloat(c.qty)) || isNaN(parseFloat(c.price))) {
       invoiceNote = (invoiceNote ? invoiceNote + ' ' : '') + '⚠️数量/単価未確定';
     }
-    rows.push([c.projectName, c.deliveryDate, c.method, c.qty, c.price, invoiceNote]);
+    rows.push({
+      name: c.name,
+      area: c.area,
+      deliveryDate: c.deliveryDate,
+      method: c.method,
+      qty: c.qty,
+      price: c.price,
+      note: invoiceNote,
+      sortKey: invoiceStartTime(c.deliveryDate, c.receivedAt)
+    });
   });
+
+  // 配布開始日順に並べる（同じ日は台帳の並び順を保つ）
+  if (INVOICE_CONFIG.SORT_BY_DATE) {
+    rows = rows.map(function(r, idx) { r.idx = idx; return r; })
+               .sort(function(a, b) { return (a.sortKey - b.sortKey) || (a.idx - b.idx); });
+  }
 
   if (rows.length === 0) {
     Logger.log('対象月 ' + month + ' の請求対象データがありません');
@@ -166,100 +187,176 @@ function exportSheetAsPdf(spreadsheetId, gid, fileName) {
 function buildInvoiceSheet(sheet, rows, year, mon) {
   var lastDay = new Date(year, mon, 0).getDate();
   var C = INVOICE_CONFIG;
+  var split = C.SPLIT_AREA_COLUMN;
+
+  // ---- 列配置（11月手修正版に準拠：A列は余白、B列からNo.）----
+  //  分割あり：B No. | C 案件名 | D 配布エリア | E 配布日 | F 配布方法 | G 数量 | H 単価 | I 金額 | J 累計 | K 備考
+  //  分割なし：B No. | C 案件名（エリア）       | D 配布日 | E 配布方法 | F 数量 | G 単価 | H 金額 | I 累計 | J 備考
+  var col = { no: 2, name: 3 };
+  var c = 4;
+  if (split) col.area = c++;
+  col.date = c++; col.method = c++; col.qty = c++; col.price = c++;
+  col.amount = c++; col.cumul = c++; col.note = c++;
+  var lastCol = col.note;
+  var L = function(n) { return columnLetter(n); };
 
   // 画面・印刷ともグリッド線を非表示にする
   sheet.setHiddenGridlines(true);
 
-  sheet.getRange('B1').setValue(mon + '月　請　求　書').setFontSize(20).setFontWeight('bold');
-  sheet.getRange('A3').setValue(C.BILL_TO).setFontSize(14).setFontWeight('bold');
+  // ---- 上部（左：タイトル・宛名・請求金額・振込先／右：請求日・番号・自社情報）----
+  sheet.getRange(1, col.name).setValue(mon + '月　請　求　書').setFontSize(20).setFontWeight('bold');
+  sheet.getRange(3, col.name).setValue(C.BILL_TO).setFontSize(14).setFontWeight('bold');
+  sheet.getRange(5, col.name).setValue('下記の通りご請求申し上げます。');
 
-  sheet.getRange('F2').setValue('請求日：' + year + '/' + mon + '/' + lastDay);
-  sheet.getRange('F3').setValue('請求書番号：' + year + Utilities.formatString('%02d', mon) + '-001');
-  sheet.getRange('F4').setValue(C.COMPANY_NAME);
-  sheet.getRange('F5').setValue(C.COMPANY_ADDRESS);
+  sheet.getRange(2, col.price).setValue('請求日：' + year + '/' + mon + '/' + lastDay);
+  sheet.getRange(3, col.price).setValue('請求書番号：' + year + Utilities.formatString('%02d', mon) + '-001');
+  sheet.getRange(4, col.price).setValue(C.COMPANY_NAME);
+  sheet.getRange(5, col.price).setValue(C.COMPANY_ADDRESS);
 
-  sheet.getRange('A5').setValue('下記の通りご請求申し上げます。');
-
-  sheet.getRange('A6').setValue('ご請求金額').setFontSize(14).setFontWeight('bold');
-  sheet.getRange('B7').setFormula('=G10')
+  // ご請求金額ボックス（C6:D7）
+  var totalCell = L(col.amount) + '10';
+  sheet.getRange(6, col.name).setValue('ご請求金額').setFontSize(14).setFontWeight('bold');
+  sheet.getRange(7, col.name).setFormula('=' + totalCell)
        .setFontSize(18).setFontWeight('bold')
        .setNumberFormat('#,##0').setHorizontalAlignment('right');
-  sheet.getRange('C7').setValue('円（税込）')
-       .setFontSize(14).setFontWeight('bold');
-  sheet.getRange('A6:C7').setBorder(true, true, true, true, false, false);
+  sheet.getRange(7, col.name + 1).setValue('円（税込）').setFontSize(14).setFontWeight('bold');
+  sheet.getRange(6, col.name, 2, 2).setBorder(true, true, true, true, false, false);
 
-  // ---- 振込口座情報（A8〜、請求金額ボックスの下）----
+  // 振込口座情報（C8〜）
   for (var b = 0; b < C.BANK_INFO.length; b++) {
-    var r = sheet.getRange(8 + b, 1).setValue(C.BANK_INFO[b]);
+    var r = sheet.getRange(8 + b, col.name).setValue(C.BANK_INFO[b]);
     if (b === 0) r.setFontWeight('bold');
   }
 
-  sheet.getRange('F8').setValue('小計').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
-  sheet.getRange('G8').setFormula('=SUM(G12:G1012)');
-  sheet.getRange('F9').setValue('消費税（10%）').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
-  sheet.getRange('G9').setFormula('=G8/10');
-  sheet.getRange('F10').setValue('合計').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
-  sheet.getRange('G10').setFormula('=SUM(G8:G9)').setFontWeight('bold');
-  sheet.getRange('F8:G10').setBorder(true, true, true, true, true, true);
-  sheet.getRange('G8:G10').setNumberFormat('#,##0');
-
+  // ---- 明細 ----
   var headerRow = 12;
-  var headers = ['No.', '案件名', '配布日', '配布方法', '数量（部）', '単価', '金額', '累計', '備考'];
-  sheet.getRange(headerRow, 1, 1, headers.length).setValues([headers])
+  var firstDataRow = headerRow + 1;
+  var n = rows.length;
+
+  var headers = [];
+  headers[col.no] = 'No.';
+  headers[col.name] = '案件名';
+  if (split) headers[col.area] = '配布エリア';
+  headers[col.date] = '配布日';
+  headers[col.method] = '配布方法';
+  headers[col.qty] = '数量（部）';
+  headers[col.price] = '単価 (円)';
+  headers[col.amount] = '金額 (円)';
+  headers[col.cumul] = '累計 (円)';
+  headers[col.note] = '備考';
+  sheet.getRange(headerRow, col.no, 1, lastCol - col.no + 1)
+       .setValues([headers.slice(col.no, lastCol + 1)])
        .setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
 
-  var detailValues = rows.map(function(r, i) {
-    return [i + 1, r[0], r[1], r[2], r[3], r[4]];
+  // No.〜単価（値）
+  var values = rows.map(function(r, i) {
+    var line = [];
+    line[col.no] = i + 1;
+    line[col.name] = split ? r.name : (r.area ? r.name + '（' + r.area + '）' : r.name);
+    if (split) line[col.area] = r.area;
+    line[col.date] = r.deliveryDate;
+    line[col.method] = r.method;
+    line[col.qty] = r.qty;
+    line[col.price] = r.price;
+    return line.slice(col.no, col.price + 1);
   });
-  sheet.getRange(headerRow + 1, 1, detailValues.length, 6).setValues(detailValues);
+  sheet.getRange(firstDataRow, col.no, n, col.price - col.no + 1).setValues(values);
 
-  // 備考列（I）：※重量特別単価 などの注記と ⚠️ 警告
-  var noteValues = rows.map(function(r) { return [r[5] || '']; });
-  sheet.getRange(headerRow + 1, 9, noteValues.length, 1).setValues(noteValues)
+  // 金額＝数量×単価、累計＝金額の累積和（いずれも式）
+  var amountFormulas = [];
+  var cumulValues = [];
+  for (var i = 0; i < n; i++) {
+    var rowNum = firstDataRow + i;
+    amountFormulas.push(['=PRODUCT(' + L(col.qty) + rowNum + ',' + L(col.price) + rowNum + ')']);
+    cumulValues.push([i === 0 ? '―' : '=SUM($' + L(col.amount) + '$' + firstDataRow + ':' + L(col.amount) + rowNum + ')']);
+  }
+  sheet.getRange(firstDataRow, col.amount, n, 1).setFormulas(amountFormulas).setNumberFormat('#,##0');
+  sheet.getRange(firstDataRow, col.cumul, n, 1).setValues(cumulValues)
+       .setFontColor(C.COLOR_CUMULATIVE).setNumberFormat('#,##0').setHorizontalAlignment('right');
+
+  // 備考（※重量特別単価・⚠️警告）
+  sheet.getRange(firstDataRow, col.note, n, 1)
+       .setValues(rows.map(function(r) { return [r.note || '']; }))
        .setFontSize(9).setFontColor('#cc0000');
 
-  var amountFormulas = rows.map(function(r, i) {
-    var rowNum = headerRow + 1 + i;
-    return ['=PRODUCT(E' + rowNum + ',F' + rowNum + ')'];
-  });
-  sheet.getRange(headerRow + 1, 7, amountFormulas.length, 1).setFormulas(amountFormulas);
+  sheet.getRange(firstDataRow, col.qty, n, 1).setNumberFormat('#,##0');
+  sheet.getRange(firstDataRow, col.price, n, 1).setNumberFormat('#,##0.##');
+  sheet.getRange(headerRow, col.no, n + 1, lastCol - col.no + 1).setBorder(true, true, true, true, true, true);
 
-  var firstDataRow = headerRow + 1;
-  var cumulValues = rows.map(function(r, i) {
-    if (i === 0) return ['―'];
-    var rowNum = firstDataRow + i;
-    return ['=SUM($G$' + firstDataRow + ':G' + rowNum + ')'];
-  });
-  sheet.getRange(firstDataRow, 8, cumulValues.length, 1).setValues(cumulValues);
-  sheet.getRange(firstDataRow, 8, cumulValues.length, 1)
-       .setFontColor(C.COLOR_CUMULATIVE).setNumberFormat('#,##0')
-       .setHorizontalAlignment('right');
+  // ---- 小計・消費税・合計（ラベル＝単価列、値＝金額列、8〜10行目）----
+  var amtCol = L(col.amount);
+  sheet.getRange(8, col.price).setValue('小計').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
+  sheet.getRange(8, col.amount).setFormula('=SUM(' + amtCol + firstDataRow + ':' + amtCol + '1012)');
+  sheet.getRange(9, col.price).setValue('消費税（10%）').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
+  sheet.getRange(9, col.amount).setFormula('=' + amtCol + '8/10');
+  sheet.getRange(10, col.price).setValue('合計').setFontWeight('bold').setBackground(C.COLOR_HEADER_BG);
+  sheet.getRange(10, col.amount).setFormula('=SUM(' + amtCol + '8:' + amtCol + '9)').setFontWeight('bold');
+  sheet.getRange(8, col.price, 3, 2).setBorder(true, true, true, true, true, true);
+  sheet.getRange(8, col.amount, 3, 1).setNumberFormat('#,##0');
 
+  // ---- 画像：ロゴは右上、印鑑は小計ブロックの左 ----
   try {
     var logoBlob = findImageInFolder(C.IMAGE_FOLDER_ID, C.LOGO_NAME_KEYWORD);
-    if (logoBlob) sheet.insertImage(logoBlob, 8, 1).setWidth(60).setHeight(60);
+    if (logoBlob) sheet.insertImage(logoBlob, col.cumul, 1).setWidth(60).setHeight(60);
   } catch (e) {
     Logger.log('ロゴ画像の挿入に失敗: ' + e.message);
   }
   try {
     var stampBlob = findImageInFolder(C.IMAGE_FOLDER_ID, C.STAMP_NAME_KEYWORD);
-    if (stampBlob) sheet.insertImage(stampBlob, 5, 8).setWidth(70).setHeight(70);
+    if (stampBlob) sheet.insertImage(stampBlob, col.price - 1, 8).setWidth(70).setHeight(70);
   } catch (e) {
     Logger.log('印鑑画像の挿入に失敗: ' + e.message);
   }
 
-  sheet.setColumnWidth(1, 40);
-  sheet.setColumnWidth(2, 280);
-  sheet.setColumnWidth(3, 100);
-  sheet.setColumnWidth(4, 80);
-  sheet.setColumnWidth(5, 90);
-  sheet.setColumnWidth(6, 90);
-  sheet.setColumnWidth(7, 100);
-  sheet.setColumnWidth(8, 100);
-  sheet.setColumnWidth(9, 150);  // 備考
-  sheet.getRange(headerRow, 1, detailValues.length + 1, 9).setBorder(true, true, true, true, true, true);
-  sheet.getRange(headerRow + 1, 5, detailValues.length, 3).setNumberFormat('#,##0.##');
-  sheet.getRange(headerRow + 1, 7, detailValues.length, 1).setNumberFormat('#,##0');
+  // ---- 列幅 ----
+  sheet.setColumnWidth(1, 20);            // A：余白
+  sheet.setColumnWidth(col.no, 40);
+  sheet.setColumnWidth(col.name, split ? 220 : 300);
+  if (split) sheet.setColumnWidth(col.area, 150);
+  sheet.setColumnWidth(col.date, 95);
+  sheet.setColumnWidth(col.method, 65);
+  sheet.setColumnWidth(col.qty, 80);
+  sheet.setColumnWidth(col.price, 75);
+  sheet.setColumnWidth(col.amount, 95);
+  sheet.setColumnWidth(col.cumul, 95);
+  sheet.setColumnWidth(col.note, 110);
+}
+
+// 列番号（1始まり）→ 列記号（A, B, …）
+function columnLetter(n) {
+  var s = '';
+  while (n > 0) {
+    var m = (n - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+// 台帳のD列（案件名）とP列（配布エリア）から {name, area} を作る
+// P列が空の旧行は、D列末尾の「（市区町村…）」をエリアとして分解する
+function invoiceNameArea(nameCell, areaCell) {
+  var area = String(areaCell || '').trim();
+  var name = String(nameCell || '').trim();
+  if (area) return { name: name, area: area };
+  var m = name.match(/^(.*?)[\s　]*[（(]([^（）()]*)[）)]$/);
+  if (m && /[都道府県市区町村郡]$/.test(m[2].trim())) {
+    return { name: m[1].trim(), area: m[2].trim() };
+  }
+  return { name: name, area: '' };
+}
+
+// 並べ替え用：配布開始日の時刻値（読めなければ末尾へ）
+function invoiceStartTime(deliveryDate, receivedTime) {
+  var m = String(deliveryDate || '').match(/(\d{1,2})\/(\d{1,2})/);
+  if (!m) return Number.MAX_SAFE_INTEGER;
+  var base = new Date(receivedTime);
+  if (isNaN(base.getTime())) base = new Date();
+  var year = base.getFullYear();
+  var month = parseInt(m[1], 10);
+  if (base.getMonth() + 1 === 12 && month === 1) year += 1;
+  if (base.getMonth() + 1 === 1 && month === 12) year -= 1;
+  return new Date(year, month - 1, parseInt(m[2], 10)).getTime();
 }
 
 // 案件名から市区名（…）・予備日表記・空白を除いた比較用キー

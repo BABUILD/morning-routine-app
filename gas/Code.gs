@@ -407,7 +407,7 @@ function parseBodyText(body) {
     return {
       projectName: '未抽出',
       deliveryDate: '未抽出',
-      rows: [{ projectName: '未抽出', deliveryDate: '未抽出', method: '未抽出', quantity: '未抽出', unitPrice: '未抽出', amount: '未計算', note: '' }],
+      rows: [{ projectName: '未抽出', name: '未抽出', area: '', deliveryDate: '未抽出', method: '未抽出', quantity: '未抽出', unitPrice: '未抽出', amount: '未計算', note: '' }],
       warnings: []
     };
   }
@@ -429,8 +429,11 @@ function parseBodyText(body) {
 
     // 明細が取れない場合、ヘッダー行の総部数だけでも拾う
     if (rows.length === 0) {
+      var hs = splitNameArea(header.projectName);
       rows.push({
         projectName: header.projectName,
+        name: hs.name,
+        area: hs.area,
         deliveryDate: header.deliveryDate,
         method: '未抽出',
         quantity: headerTotal !== null ? String(headerTotal) : '未抽出',
@@ -569,7 +572,7 @@ function testExtraction() {
   var result = extractEmailData(fakeMessage);
   Logger.log('抽出行数: ' + result.rows.length);
   result.rows.forEach(function(r, i) {
-    Logger.log((i + 1) + '. ' + r.projectName + ' | ' + r.deliveryDate + ' | ' +
+    Logger.log((i + 1) + '. ' + r.name + ' | エリア: ' + (r.area || '（なし）') + ' | ' + r.deliveryDate + ' | ' +
                r.method + ' | ' + r.quantity + '部 | ' + r.unitPrice + '円 | ' + r.amount +
                (r.note ? ' | 備考: ' + r.note : ''));
   });
@@ -686,6 +689,9 @@ function parseDetailLines(lines, projectName, deliveryDate) {
   // 単価は任意（書かれていない案件もある）
   var methodGlobalRe = /(集合|戸建|ローラー)[\s　]*(\d[\d,，]*)部(?:[^\d集戸ロ\n]*([\d.]+)円)?/g;
 
+  // ヘッダー行から来た「案件名（エリア）」を案件名とエリアに分ける
+  var headerSplit = splitNameArea(projectName);
+
   // 直前の明細行の地区を、地区なしの継続行（字下げ行）に引き継ぐ
   //   加古川市：集合4000部　6円/部
   //   　　　　　戸建4500部　6円/部   ← この行は加古川市扱い
@@ -698,9 +704,9 @@ function parseDetailLines(lines, projectName, deliveryDate) {
     var cityMatch = line.match(cityRe);
     var city = cityMatch ? cityMatch[1].trim() : lastCity;
     if (cityMatch) lastCity = city;
-    var rowProjectName = city
-      ? projectName.replace(/（[^）]+）$/, '') + '（' + city + '）'
-      : projectName;
+    // 明細行に地区があればそれを、なければヘッダー行のエリアを使う
+    var area = city || headerSplit.area;
+    var rowProjectName = area ? headerSplit.name + '（' + area + '）' : headerSplit.name;
 
     // 明細行に付いた注記（例「…5円/部　※重量特別単価」）はその行の明細に付ける
     var lineNote = splitNotes(line).join(' / ');
@@ -711,7 +717,9 @@ function parseDetailLines(lines, projectName, deliveryDate) {
       var qty = match[2].replace(/[,，]/g, '');
       var price = match[3] || '未抽出';
       rows.push({
-        projectName: rowProjectName,
+        projectName: rowProjectName,   // 表示用「案件名（エリア）」
+        name: headerSplit.name,        // 台帳D列：案件名のみ
+        area: area,                    // 台帳P列：配布エリア
         deliveryDate: deliveryDate,
         method: match[1],
         quantity: qty,
@@ -722,6 +730,19 @@ function parseDetailLines(lines, projectName, deliveryDate) {
     }
   }
   return rows;
+}
+
+// 「案件名（エリア）」を {name, area} に分ける
+// 末尾の（…）の中身が市区町村名で終わる場合だけエリアとみなす
+//   コープ住宅（住宅の健康診断）（東灘区・灘区・兵庫区） → name=コープ住宅（住宅の健康診断）, area=東灘区・灘区・兵庫区
+//   コープ住宅（中部営業所）                           → name=そのまま, area=''
+function splitNameArea(combined) {
+  var s = String(combined || '').trim();
+  var m = s.match(/^(.*?)[\s　]*[（(]([^（）()]*)[）)]$/);
+  if (m && /[都道府県市区町村郡]$/.test(m[2].trim())) {
+    return { name: m[1].trim(), area: m[2].trim() };
+  }
+  return { name: s, area: '' };
 }
 
 function calcAmt(quantity, unitPrice) {
@@ -920,8 +941,11 @@ function writeLedger(message, saveResult, extracted, correctionInfo, senderInfo)
   var sheet = ss.getSheetByName(CONFIG.LEDGER_SHEET_NAME);
   if (!sheet) {
     sheet = ss.insertSheet(CONFIG.LEDGER_SHEET_NAME);
-    sheet.appendRow(['受信日時','送信元','件名','案件名','配布日','配布方式','部数','単価','金額','元メールHTML URL','添付ファイルURL','確認ステータス','請求書反映ステータス','備考']);
+    sheet.appendRow(['受信日時','送信元','件名','案件名','配布日','配布方式','部数','単価','金額','元メールHTML URL','添付ファイルURL','確認ステータス','請求書反映ステータス','備考','完了報告','配布エリア']);
   }
+  // P列「配布エリア」：既存シートにヘッダーがなければ付ける
+  // （D列「案件名」は案件名のみ。既存行の「案件名（エリア）」は読む側で分解するので作り直し不要）
+  if (sheet.getRange(1, 16).getValue() === '') sheet.getRange(1, 16).setValue('配布エリア');
   var receivedAt = formatDateJST(message.getDate());
   var attachmentUrlsStr = saveResult.attachmentUrls.join(', ') || '（なし）';
 
@@ -957,12 +981,17 @@ function writeLedger(message, saveResult, extracted, correctionInfo, senderInfo)
     var rowNote = noteStr;
     if (row.note) rowNote = (rowNote ? rowNote + ' / ' : '') + row.note;
 
+    // 案件名とエリアは別列に書く（D列＝案件名のみ、P列＝配布エリア）
+    var na = (row.name !== undefined) ? { name: row.name, area: row.area || '' } : splitNameArea(row.projectName);
+
     sheet.appendRow([
       receivedAt, message.getFrom(), message.getSubject(),
-      row.projectName, row.deliveryDate || extracted.deliveryDate, row.method,
+      na.name, row.deliveryDate || extracted.deliveryDate, row.method,
       row.quantity, row.unitPrice, row.amount,
       saveResult.htmlFileUrl, attachmentUrlsStr,
-      confirmStatus, billStatus, rowNote
+      confirmStatus, billStatus, rowNote,
+      '',          // O列：完了報告（報告スクリプトが書く）
+      na.area      // P列：配布エリア
     ]);
   });
 }
