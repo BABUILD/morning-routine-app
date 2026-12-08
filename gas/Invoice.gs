@@ -32,7 +32,7 @@ var INVOICE_CONFIG = {
   // 案件名と配布エリアを別の列に分ける（false にすると「案件名（エリア）」の1列表示）
   SPLIT_AREA_COLUMN: true,
   // 明細を配布開始日順に並べる（false なら台帳の並び順のまま）
-  SORT_BY_DATE: true
+  SORT_BY_DATE: false
 };
 
 function createMonthlyInvoice() {
