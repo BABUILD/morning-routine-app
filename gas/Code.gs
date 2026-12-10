@@ -63,8 +63,9 @@ function runProcessInner(dateFilter, cutoff) {
     var senderInfo = CONFIG.TARGET_SENDERS[s];
     var query = 'from:' + senderInfo.email +
                 (senderInfo.subject ? ' subject:"' + senderInfo.subject + '"' : '') +
-                ' -label:' + CONFIG.SAVED_LABEL_NAME +
                 ' ' + dateFilter;
+    // ※「保存済み」ラベルで除外しない：同じスレッドに後から追加メールが来ると
+    //   スレッドごと除外されて取りこぼすため。重複は処理ログのメールIDで防ぐ
     var threads = GmailApp.search(query, 0, CONFIG.MAX_EMAILS_PER_RUN);
 
     for (var t = 0; t < threads.length; t++) {
@@ -1029,6 +1030,40 @@ function writeLedger(message, saveResult, extracted, correctionInfo, senderInfo)
       na.area      // P列：配布エリア
     ]);
   });
+}
+
+// ============================================================
+// 取りこぼし点検：期間内の対象メールのうち、処理ログにないものを一覧表示する（台帳には書かない）
+//   使い方：findMissedEmails を実行 → 実行ログに一覧。取り込むなら processMissedEmails を実行
+// ============================================================
+function findMissedEmails() { return scanMissedEmails(false); }
+function processMissedEmails() { return scanMissedEmails(true); }
+
+function scanMissedEmails(doProcess) {
+  var days = 45;
+  var cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  var processedIds = getProcessedMessageIds();
+  var savedLabel = getOrCreateLabel(CONFIG.SAVED_LABEL_NAME);
+  var missed = 0;
+  CONFIG.TARGET_SENDERS.forEach(function(senderInfo) {
+    var query = 'from:' + senderInfo.email +
+                (senderInfo.subject ? ' subject:"' + senderInfo.subject + '"' : '') + ' newer_than:' + days + 'd';
+    GmailApp.search(query, 0, 200).forEach(function(thread) {
+      thread.getMessages().forEach(function(message) {
+        if (message.getDate() < cutoff) return;
+        if (message.getFrom().indexOf(senderInfo.email) === -1) return;
+        if (senderInfo.subject && message.getSubject().indexOf(senderInfo.subject) === -1) return;
+        if (processedIds[message.getId()]) return;
+        missed++;
+        Logger.log('未処理: ' + formatDateJST(message.getDate()) + ' / ' + message.getSubject() + ' / ID ' + message.getId());
+        if (doProcess) {
+          processSingleEmail(message, thread, savedLabel, senderInfo);
+          processedIds[message.getId()] = true;
+        }
+      });
+    });
+  });
+  Logger.log(missed === 0 ? '取りこぼしはありません' : '未処理メール ' + missed + ' 通' + (doProcess ? 'を取り込みました' : '（取り込むなら processMissedEmails を実行）'));
 }
 
 // ============================================================
